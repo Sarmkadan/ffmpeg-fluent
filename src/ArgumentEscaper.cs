@@ -5,9 +5,10 @@ using System.Text;
 namespace FFmpegFluent;
 
 /// <summary>
-/// Provides OS-specific argument escaping and quoting for FFmpeg CLI arguments.
+/// Provides argument escaping and quoting for FFmpeg CLI arguments.
 /// This class handles proper escaping of paths, filter graphs, and other arguments
-/// to prevent command injection and ensure correct argument parsing on both Windows and Unix systems.
+/// to prevent command injection and ensure correct argument parsing. Quoting follows the Windows
+/// command-line rules on every platform, because that is how <c>ProcessStartInfo.Arguments</c> is split.
 /// </summary>
 public static class ArgumentEscaper
 {
@@ -26,15 +27,7 @@ public static class ArgumentEscaper
         // Normalize path separators for consistency
         var normalizedPath = path.Replace('\\', Path.DirectorySeparatorChar);
 
-        // Use OS-specific quoting rules
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-        {
-            return EscapePathWindows(normalizedPath);
-        }
-        else
-        {
-            return EscapePathUnix(normalizedPath);
-        }
+        return EscapeForCommandLine(normalizedPath);
     }
 
     /// <summary>
@@ -91,105 +84,32 @@ public static class ArgumentEscaper
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(value);
 
-        // For generic arguments, we quote them to handle spaces and special characters
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-        {
-            return EscapeArgumentWindows(value);
-        }
-        else
-        {
-            return EscapeArgumentUnix(value);
-        }
+        return EscapeForCommandLine(value);
     }
 
     /// <summary>
-    /// Windows-specific path escaping using the rules from CommandLineToArgvW.
+    /// Quotes a value using the Windows command-line rules (CommandLineToArgvW), applied on every platform.
+    /// A value with no whitespace and no double quotes is returned unchanged. Otherwise it is wrapped in
+    /// double quotes, each embedded double quote is preceded by a backslash, and every backslash that
+    /// precedes a quote or the closing quote is doubled.
     /// </summary>
-    private static string EscapePathWindows(string path)
+    private static string EscapeForCommandLine(string value)
     {
-        // Windows rules:
-        // 1. If path contains spaces, it must be quoted
-        // 2. If path contains quotes, each quote must be escaped with backslash
+        // Rules:
+        // 1. If the value contains whitespace (space, tab, ...), it must be quoted
+        // 2. If the value contains double quotes, each quote must be escaped with a backslash
         // 3. Backslashes before a quote are treated as escape characters
-        // 4. Backslashes at end of path are doubled
+        // 4. Backslashes at the end of a quoted value are doubled
 
-        if (path.IndexOf(' ') < 0 && path.IndexOf('"') < 0)
+        if (!value.Any(c => char.IsWhiteSpace(c)) && value.IndexOf('"') < 0)
         {
-            // No spaces or quotes, no need to quote
-            return path;
+            return value;
         }
 
-        var sb = new StringBuilder(path.Length + 2);
-        sb.Append('"');
-
-        int backslashes = 0;
-        foreach (char c in path)
-        {
-            switch (c)
-            {
-                case '\\':
-                    backslashes++;
-                    sb.Append(c);
-                    break;
-                case '"':
-                    // Escape all backslashes before the quote
-                    sb.Append('\\', backslashes * 2);
-                    sb.Append("\\\"");
-                    backslashes = 0;
-                    break;
-                default:
-                    sb.Append(c);
-                    backslashes = 0;
-                    break;
-            }
-        }
-
-        // Double trailing backslashes
-        sb.Append('\\', backslashes);
-        sb.Append('"');
-
-        return sb.ToString();
-    }
-
-    /// <summary>
-    /// Unix-specific path escaping.
-    /// </summary>
-    private static string EscapePathUnix(string path)
-    {
-        // Unix rules:
-        // 1. If path contains spaces, it must be quoted
-        // 2. Single quotes within the path are escaped by closing and reopening the quote
-
-        if (path.IndexOf(' ') < 0 && path.IndexOf('\'') < 0)
-        {
-            // No spaces or quotes, no need to quote
-            return path;
-        }
-
-        // Use single quotes for Unix, escape single quotes inside by closing quote, adding escaped quote, reopening
-        return $"'{path.Replace("'", "'\\''")}'";
-    }
-
-    /// <summary>
-    /// Windows-specific argument escaping.
-    /// </summary>
-    private static string EscapeArgumentWindows(string value)
-    {
-        // For Windows, use double quotes and escape internal quotes
-        if (value.IndexOf('"') < 0)
-        {
-            // No quotes, simple case
-            if (value.IndexOf(' ') < 0)
-            {
-                return value;
-            }
-            return $"\"{value}\"";
-        }
-
-        // Has quotes, need to escape them
         var sb = new StringBuilder(value.Length + 2);
         sb.Append('"');
 
+        // Backslashes are counted and written only once the following character is known.
         int backslashes = 0;
         foreach (char c in value)
         {
@@ -197,43 +117,26 @@ public static class ArgumentEscaper
             {
                 case '\\':
                     backslashes++;
-                    sb.Append(c);
                     break;
                 case '"':
-                    sb.Append('\\', backslashes * 2);
-                    sb.Append("\\\"");
+                    // 2n backslashes escape themselves, plus one more that escapes the quote
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
                     backslashes = 0;
                     break;
                 default:
+                    // Backslashes not followed by a quote are literal
+                    sb.Append('\\', backslashes);
                     sb.Append(c);
                     backslashes = 0;
                     break;
             }
         }
 
-        sb.Append('\\', backslashes);
+        // Double trailing backslashes so they do not escape the closing quote
+        sb.Append('\\', backslashes * 2);
         sb.Append('"');
 
         return sb.ToString();
-    }
-
-    /// <summary>
-    /// Unix-specific argument escaping.
-    /// </summary>
-    private static string EscapeArgumentUnix(string value)
-    {
-        // For Unix, use single quotes and escape single quotes
-        if (value.IndexOf('\'') < 0)
-        {
-            // No single quotes, simple case
-            if (value.IndexOf(' ') < 0)
-            {
-                return value;
-            }
-            return $"'{value}'";
-        }
-
-        // Has single quotes, escape them
-        return $"'{value.Replace("'", "'\\''")}'";
     }
 }
