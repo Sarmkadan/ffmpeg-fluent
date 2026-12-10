@@ -114,7 +114,7 @@ namespace FFmpegFluent
             {
                 // Using -ss after -i for precise seeking.
                 args.Add("-ss");
-                args.Add(_position.Value.ToString(@"hh\:mm\:ss\.fff"));
+                args.Add(FormattableString.Invariant($"{(int)_position.Value.TotalHours:D2}:{_position.Value.Minutes:D2}:{_position.Value.Seconds:D2}.{_position.Value.Milliseconds:D3}"));
             }
 
             // Video filter chain

@@ -28,10 +28,16 @@ public sealed class InputFile
     /// <summary>
     /// Sets the start time for the input file (-ss option).
     /// </summary>
-    /// <param name="start">The start time.</param>
+    /// <param name="start">The start time. Must not be negative; values beyond 24 hours are allowed.</param>
     /// <returns>The current <see cref="InputFile"/> instance for fluent chaining.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="start"/> is negative.</exception>
     public InputFile Seek(TimeSpan start)
     {
+        if (start < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(start), start, "Seek position must not be negative.");
+        }
+
         _start = start;
         return this;
     }
@@ -39,10 +45,16 @@ public sealed class InputFile
     /// <summary>
     /// Sets the duration for the input file (-t option).
     /// </summary>
-    /// <param name="d">The duration.</param>
+    /// <param name="d">The duration. Must be greater than zero; values beyond 24 hours are allowed.</param>
     /// <returns>The current <see cref="InputFile"/> instance for fluent chaining.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="d"/> is zero or negative.</exception>
     public InputFile Duration(TimeSpan d)
     {
+        if (d <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(d), d, "Duration must be greater than zero.");
+        }
+
         _duration = d;
         return this;
     }
@@ -109,7 +121,7 @@ public sealed class InputFile
 
     private static string FormatTime(TimeSpan time)
     {
-        // Format as HH:mm:ss.ffffff
-        return $"{time.Hours:D2}:{time.Minutes:D2}:{time.Seconds:D2}.{time.Milliseconds:D3}";
+        // Format as HH:mm:ss.fff where HH is total hours (may exceed 23), not the 0-23 Hours component.
+        return FormattableString.Invariant($"{(int)time.TotalHours:D2}:{time.Minutes:D2}:{time.Seconds:D2}.{time.Milliseconds:D3}");
     }
 }
