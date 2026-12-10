@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
@@ -439,105 +440,105 @@ public sealed class FFmpegLocator : IFFmpegLocator
             $"resolution=failed executable={executable} searchedLocations='{string.Join("; ", searchedLocations)}'"));
     }
 
+    /// <summary>
+/// Parses an FFmpeg version string from 'ffmpeg -version' output.
+/// </summary>
+/// <param name="versionOutput">The output string from 'ffmpeg -version' (stdout or stderr).</param>
+/// <returns>The parsed <see cref="FFmpegVersion"/>.</returns>
+/// <exception cref="InvalidOperationException">Thrown when the output does not match the expected format.</exception>
+public static FFmpegVersion ParseVersion(string versionOutput)
+    {
+        // Parse version from output like:
+        // ffmpeg version 5.1.2-0+deb12u1 Copyright (c) 2000-2023...
+        // ffmpeg version n6.0-3-g8b7c9d123 Copyright (c)...
+        // ffmpeg version 7.0 Copyright (c)...
+        var match = Regex.Match(versionOutput,
+            @"ffmpeg\s+version\s+(?:[nv]?(\d+)\.(\d+)(?:\.(\d+))?(?:[\.-](\d+))?)");
+
+        if (match.Success)
+        {
+            var major = int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
+            var minor = int.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture);
+            var patch = match.Groups[3].Success ? int.Parse(match.Groups[3].Value, CultureInfo.InvariantCulture) : 0;
+            var build = match.Groups[4].Success ? (int?)int.Parse(match.Groups[4].Value, CultureInfo.InvariantCulture) : null;
+            return new FFmpegVersion(major, minor, patch, build);
+        }
+
+        throw new InvalidOperationException(
+            $"Could not parse FFmpeg version from output: '{versionOutput}'.");
+    }
+
     private static FFmpegVersion GetVersion(string executablePath)
     {
-        try
+        using var process = new Process
         {
-            var process = new Process
+            StartInfo = new ProcessStartInfo
             {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = executablePath,
-                    Arguments = "-version",
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                }
-            };
-
-            process.Start();
-            var output = process.StandardOutput.ReadToEnd();
-            var error = process.StandardError.ReadToEnd();
-            process.WaitForExit();
-
-            // Combine stdout and stderr as version info can appear in either
-            var versionOutput = output + error;
-
-            // Parse version from output like:
-            // ffmpeg version 5.1.2-0+deb12u1 Copyright (c) 2000-2023...
-            // ffmpeg version n6.0-3-g8b7c9d123 Copyright (c)...
-            var match = Regex.Match(versionOutput,
-                @"ffmpeg\s+version\s+(?:[nv]?(\d+)\.(\d+)\.(\d+)(?:[\.-](\d+))?)");
-
-            if (match.Success)
-            {
-                var major = int.Parse(match.Groups[1].Value);
-                var minor = int.Parse(match.Groups[2].Value);
-                var patch = int.Parse(match.Groups[3].Value);
-                var build = match.Groups[4].Success ? (int?)int.Parse(match.Groups[4].Value) : null;
-                return new FFmpegVersion(major, minor, patch, build);
+                FileName = executablePath,
+                Arguments = "-version",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
             }
+        };
 
-            throw new InvalidOperationException(
-                $"Could not parse FFmpeg version from executable at '{executablePath}'. " +
-                "Output did not match expected format.");
-        }
-        catch (Exception ex)
-        {
-            throw new InvalidOperationException(
-                $"Failed to verify FFmpeg executable at '{executablePath}'.", ex);
-        }
+        process.Start();
+        var taskStdout = process.StandardOutput.ReadToEndAsync();
+        var taskStderr = process.StandardError.ReadToEndAsync();
+        process.WaitForExit();
+
+        // Combine stdout and stderr as version info can appear in either
+        var versionOutput = taskStdout.Result + taskStderr.Result;
+
+        return ParseVersion(versionOutput);
     }
 
     private static async Task<FFmpegVersion> GetVersionAsync(string executablePath, CancellationToken cancellationToken)
     {
+        using var process = new Process
+        {
+            StartInfo = new ProcessStartInfo
+            {
+                FileName = executablePath,
+                Arguments = "-version",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            }
+        };
+
+        process.Start();
+
+        // Read stdout and stderr concurrently to avoid deadlock
+        var taskStdout = process.StandardOutput.ReadToEndAsync(cancellationToken);
+        var taskStderr = process.StandardError.ReadToEndAsync(cancellationToken);
+
         try
         {
-            var process = new Process
-            {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = executablePath,
-                    Arguments = "-version",
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                }
-            };
-
-            process.Start();
-            var output = await process.StandardOutput.ReadToEndAsync().ConfigureAwait(false);
-            var error = await process.StandardError.ReadToEndAsync().ConfigureAwait(false);
             await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-
-            // Combine stdout and stderr as version info can appear in either
-            var versionOutput = output + error;
-
-            // Parse version from output like:
-            // ffmpeg version 5.1.2-0+deb12u1 Copyright (c) 2000-2023...
-            // ffmpeg version n6.0-3-g8b7c9d123 Copyright (c)...
-            var match = Regex.Match(versionOutput,
-                @"ffmpeg\s+version\s+(?:[nv]?(\d+)\.(\d+)\.(\d+)(?:[\.-](\d+))?)");
-
-            if (match.Success)
-            {
-                var major = int.Parse(match.Groups[1].Value);
-                var minor = int.Parse(match.Groups[2].Value);
-                var patch = int.Parse(match.Groups[3].Value);
-                var build = match.Groups[4].Success ? (int?)int.Parse(match.Groups[4].Value) : null;
-                return new FFmpegVersion(major, minor, patch, build);
-            }
-
-            throw new InvalidOperationException(
-                $"Could not parse FFmpeg version from executable at '{executablePath}'. " +
-                "Output did not match expected format.");
         }
-        catch (Exception ex)
+        catch (OperationCanceledException)
         {
-            throw new InvalidOperationException(
-                $"Failed to verify FFmpeg executable at '{executablePath}'.", ex);
+            // Kill the process tree on cancellation
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(true);
+                }
+            }
+            catch
+            {
+                // Ignore errors during kill
+            }
+            throw;
         }
+
+        // Combine stdout and stderr as version info can appear in either
+        var versionOutput = await taskStdout.ConfigureAwait(false) + await taskStderr.ConfigureAwait(false);
+
+        return ParseVersion(versionOutput);
     }
 }
