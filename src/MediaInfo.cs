@@ -89,6 +89,93 @@ namespace FFmpegFluent
         }
 
         /// <summary>
+        /// Parses a ffprobe JSON string and returns a MediaInfo object.
+        /// Uses tolerant property parsing: numeric properties that appear as strings
+        /// (e.g. "48000") are parsed correctly, and missing properties default to safe values.
+        /// </summary>
+        /// <param name="json">The ffprobe JSON output as a string.</param>
+        /// <returns>A MediaInfo object containing parsed information.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="json"/> is null.</exception>
+        /// <exception cref="ArgumentException"><paramref name="json"/> is empty or whitespace.</exception>
+        /// <exception cref="InvalidOperationException">Thrown when the JSON cannot be parsed.</exception>
+        public static MediaInfo Parse(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                throw new ArgumentException("JSON string must not be null or whitespace.", nameof(json));
+            }
+
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+
+            // Parse format properties with tolerant parsing
+            var format = root.GetProperty("format");
+            long bitRate = TryParseBitRate(format);
+            TimeSpan duration = TryParseDuration(format);
+            string formatName = format.GetProperty("format_name").GetString() ?? "unknown";
+
+            // Parse streams - collect first video and first audio stream
+            string? videoCodec = null;
+            string? audioCodec = null;
+            int width = 0;
+            int height = 0;
+            double frameRate = 0.0;
+            int audioChannels = 0;
+            int sampleRate = 0;
+
+            foreach (var stream in root.GetProperty("streams").EnumerateArray())
+            {
+                var codecType = stream.TryGetProperty("codec_type", out var ct) ? ct.GetString() : null;
+
+                if (codecType == "video")
+                {
+                    // Take the first video stream only
+                    if (videoCodec == null)
+                    {
+                        videoCodec = TryGetString(stream, "codec_name");
+                        width = TryGetInt32(stream, "width");
+                        height = TryGetInt32(stream, "height");
+
+                        var rFrameRate = TryGetString(stream, "r_frame_rate");
+                        if (rFrameRate != null)
+                        {
+                            var parts = rFrameRate.Split('/');
+                            if (parts.Length == 2 &&
+                                int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var numerator) &&
+                                int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var denominator) &&
+                                denominator != 0)
+                            {
+                                frameRate = (double)numerator / denominator;
+                            }
+                        }
+                    }
+                }
+                else if (codecType == "audio")
+                {
+                    // Take the first audio stream only
+                    if (audioCodec == null)
+                    {
+                        audioCodec = TryGetString(stream, "codec_name");
+                        audioChannels = TryGetInt32(stream, "channels");
+                        sampleRate = TryParseSampleRate(stream, "sample_rate");
+                    }
+                }
+            }
+
+            return new MediaInfo(
+                duration,
+                bitRate,
+                videoCodec,
+                audioCodec,
+                width,
+                height,
+                frameRate,
+                audioChannels,
+                sampleRate,
+                formatName);
+        }
+
+        /// <summary>
         /// Probes the media file at the specified path and returns information about it.
         /// </summary>
         /// <param name="filePath">The path to the media file to probe.</param>
@@ -103,10 +190,12 @@ namespace FFmpegFluent
         {
             ArgumentException.ThrowIfNullOrEmpty(filePath);
 
+            var escapedPath = ArgumentEscaper.EscapePath(filePath);
+
             var startInfo = new ProcessStartInfo
             {
                 FileName = ffprobePath,
-                Arguments = $"-v error -print_format json -show_format -show_streams \"{filePath}\"",
+                Arguments = $"-v error -print_format json -show_format -show_streams {escapedPath}",
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,
@@ -163,60 +252,7 @@ namespace FFmpegFluent
                     throw new InvalidOperationException($"ffprobe failed with exit code {process.ExitCode}. Error: {error}");
                 }
 
-                var json = JsonDocument.Parse(output);
-                var root = json.RootElement;
-
-                var format = root.GetProperty("format");
-                var bitRate = long.Parse(format.GetProperty("bit_rate").GetString() ?? "0", CultureInfo.InvariantCulture);
-
-                var duration = TimeSpan.FromSeconds(double.Parse(format.GetProperty("duration").GetString() ?? "0", CultureInfo.InvariantCulture));
-
-                string? videoCodec = null;
-                string? audioCodec = null;
-                int width = 0;
-                int height = 0;
-                double frameRate = 0.0;
-                int audioChannels = 0;
-                int sampleRate = 0;
-                string formatName = format.GetProperty("format_name").GetString() ?? "unknown";
-
-                foreach (var stream in root.GetProperty("streams").EnumerateArray())
-                {
-                    var codecType = stream.GetProperty("codec_type").GetString();
-                    if (codecType == "video")
-                    {
-                        videoCodec = stream.GetProperty("codec_name").GetString();
-                        width = stream.GetProperty("width").GetInt32();
-                        height = stream.GetProperty("height").GetInt32();
-                        var rFrameRate = stream.GetProperty("r_frame_rate").GetString();
-                        if (rFrameRate != null)
-                        {
-                            var parts = rFrameRate.Split('/');
-                            if (parts.Length == 2 && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var numerator) && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var denominator) && denominator != 0)
-                            {
-                                frameRate = (double)numerator / denominator;
-                            }
-                        }
-                    }
-                    else if (codecType == "audio")
-                    {
-                        audioCodec = stream.GetProperty("codec_name").GetString();
-                        audioChannels = stream.GetProperty("channels").GetInt32();
-                        sampleRate = stream.GetProperty("sample_rate").GetInt32();
-                    }
-                }
-
-                return new MediaInfo(
-                    duration,
-                    bitRate,
-                    videoCodec,
-                    audioCodec,
-                    width,
-                    height,
-                    frameRate,
-                    audioChannels,
-                    sampleRate,
-                    formatName);
+                return Parse(output);
             }
             catch (Exception ex) when (ex is not InvalidOperationException and not TimeoutException)
             {
@@ -230,6 +266,96 @@ namespace FFmpegFluent
                     process.Kill();
                 }
             }
+        }
+
+        private static long TryParseBitRate(JsonElement format)
+        {
+            if (format.TryGetProperty("bit_rate", out var bitRateProp))
+            {
+                if (bitRateProp.ValueKind == JsonValueKind.Number)
+                {
+                    if (bitRateProp.TryGetInt64(out var parsed))
+                    {
+                        return parsed;
+                    }
+                }
+                else if (bitRateProp.ValueKind == JsonValueKind.String)
+                {
+                    var value = bitRateProp.GetString();
+                    if (long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+                    {
+                        return parsed;
+                    }
+                }
+            }
+            return 0;
+        }
+
+        private static TimeSpan TryParseDuration(JsonElement format)
+        {
+            if (format.TryGetProperty("duration", out var durationProp))
+            {
+                if (durationProp.ValueKind == JsonValueKind.Number)
+                {
+                    if (durationProp.TryGetDouble(out var parsed))
+                    {
+                        return TimeSpan.FromSeconds(parsed);
+                    }
+                }
+                else if (durationProp.ValueKind == JsonValueKind.String)
+                {
+                    var value = durationProp.GetString();
+                    if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed))
+                    {
+                        return TimeSpan.FromSeconds(parsed);
+                    }
+                }
+            }
+            return TimeSpan.Zero;
+        }
+
+        private static string? TryGetString(JsonElement stream, string propertyName)
+        {
+            if (stream.TryGetProperty(propertyName, out var prop))
+            {
+                return prop.GetString();
+            }
+            return null;
+        }
+
+        private static int TryGetInt32(JsonElement stream, string propertyName)
+        {
+            if (stream.TryGetProperty(propertyName, out var prop))
+            {
+                if (prop.ValueKind == JsonValueKind.Number)
+                {
+                    return prop.TryGetInt32(out var parsed) ? parsed : 0;
+                }
+                if (prop.ValueKind == JsonValueKind.String)
+                {
+                    return int.TryParse(prop.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) ? parsed : 0;
+                }
+                return 0;
+            }
+            return 0;
+        }
+
+        private static int TryParseSampleRate(JsonElement stream, string propertyName)
+        {
+            if (stream.TryGetProperty(propertyName, out var prop))
+            {
+                if (prop.ValueKind == JsonValueKind.Number)
+                {
+                    return prop.TryGetInt32(out var parsed) ? parsed : 0;
+                }
+                if (prop.ValueKind == JsonValueKind.String)
+                {
+                    var value = prop.GetString() ?? "0";
+                    return int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) ? parsed : 0;
+                }
+                return 0;
+            }
+            return 0;
         }
 
         private static async Task<string> ReadStreamWithLimitAsync(Stream stream, int maxBytes, CancellationToken ct)
