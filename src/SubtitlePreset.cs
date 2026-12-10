@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -98,6 +99,8 @@ public sealed class SubtitlePreset
     /// <param name="ffmpegPath">Path to the ffmpeg executable. Defaults to "ffmpeg".</param>
     /// <param name="ct">Cancellation token.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
+    /// <exception cref="OperationCanceledException">The operation was cancelled via the cancellation token.</exception>
+    /// <exception cref="FFmpegException">Thrown when FFmpeg exits with a non-zero exit code.</exception>
     public async Task RunAsync(string ffmpegPath = "ffmpeg", CancellationToken ct = default)
     {
         var arguments = BuildArguments();
@@ -118,12 +121,65 @@ public sealed class SubtitlePreset
 
         process.Start();
 
-        await process.WaitForExitAsync(ct).ConfigureAwait(false);
+        // Read stderr concurrently to avoid deadlock:
+        // ffmpeg writes a lot of stderr; if we wait for exit first and the pipe
+        // buffer (~64 KB) fills, ffmpeg blocks and WaitForExitAsync never completes.
+        var stderrTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var reader = process.StandardError;
+                var sb = new StringBuilder();
+                var buffer = new char[4096];
+                while (true)
+                {
+                    // .NET 8+ Stream.ReadAsync(byte[], int, int, CancellationToken)
+                    // but we use the simpler ReadLine-based approach for compatibility
+                    var line = await reader.ReadLineAsync().ConfigureAwait(false);
+                    if (line is null) break;
+                    sb.AppendLine(line);
+                }
+                return sb.ToString();
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected when cancellation is requested before exit
+                throw;
+            }
+        }, ct);
+
+        try
+        {
+            // Wait for both exit and stderr read concurrently
+            await Task.WhenAll(process.WaitForExitAsync(ct), stderrTask).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            if (!process.HasExited)
+            {
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch (InvalidOperationException)
+                {
+                    // The process exited between the HasExited check and Kill; nothing left to stop.
+                }
+            }
+            await process.WaitForExitAsync().ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            throw;
+        }
+
+        // Get the stderr that was read concurrently
+        var stderr = stderrTask.IsCompleted ? stderrTask.Result : await stderrTask;
 
         if (process.ExitCode != 0)
         {
-            var error = await process.StandardError.ReadToEndAsync().ConfigureAwait(false);
-            throw new InvalidOperationException($"FFmpeg failed with exit code {process.ExitCode}. Error: {error}");
+            throw new FFmpegException(
+                $"{ffmpegPath} {string.Join(" ", arguments)}",
+                process.ExitCode,
+                stderr ?? string.Empty);
         }
     }
 

@@ -1,5 +1,8 @@
 using System;
+using System.Diagnostics;
 using System.Globalization;
+using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -37,13 +40,13 @@ public sealed class WatermarkHelper
     private double _scale = 0.2;
 
     /// <summary>
-/// Initializes a new instance of the <see cref="WatermarkHelper"/> class.
-/// </summary>
-/// <param name="inputPath">The path to the input video file.</param>
-/// <param name="watermarkPath">The path to the watermark image file.</param>
-/// <param name="outputPath">The path where the output video with watermark will be saved.</param>
-/// <exception cref="ArgumentNullException">Thrown when any of the paths is null.</exception>
-public WatermarkHelper(string inputPath, string watermarkPath, string outputPath)
+    /// Initializes a new instance of the <see cref="WatermarkHelper"/> class.
+    /// </summary>
+    /// <param name="inputPath">The path to the input video file.</param>
+    /// <param name="watermarkPath">The path to the watermark image file.</param>
+    /// <param name="outputPath">The path where the output video with watermark will be saved.</param>
+    /// <exception cref="ArgumentNullException">Thrown when any of the paths is null.</exception>
+    public WatermarkHelper(string inputPath, string watermarkPath, string outputPath)
     {
         _inputPath = inputPath ?? throw new ArgumentNullException(nameof(inputPath));
         _watermarkPath = watermarkPath ?? throw new ArgumentNullException(nameof(watermarkPath));
@@ -51,12 +54,12 @@ public WatermarkHelper(string inputPath, string watermarkPath, string outputPath
     }
 
     /// <summary>
-/// Sets the position and margin for the watermark.
-/// </summary>
-/// <param name="pos">The position where the watermark will be placed on the video.</param>
-/// <param name="margin">The margin in pixels from the edge of the video. Default is 10.</param>
-/// <returns>The current <see cref="WatermarkHelper"/> instance for method chaining.</returns>
-public WatermarkHelper At(WatermarkPosition pos, int margin = 10)
+    /// Sets the position and margin for the watermark.
+    /// </summary>
+    /// <param name="pos">The position where the watermark will be placed on the video.</param>
+    /// <param name="margin">The margin in pixels from the edge of the video. Default is 10.</param>
+    /// <returns>The current <see cref="WatermarkHelper"/> instance for method chaining.</returns>
+    public WatermarkHelper At(WatermarkPosition pos, int margin = 10)
     {
         _position = pos;
         _margin = margin;
@@ -64,12 +67,12 @@ public WatermarkHelper At(WatermarkPosition pos, int margin = 10)
     }
 
     /// <summary>
-/// Sets the opacity of the watermark.
-/// </summary>
-/// <param name="opacity">The opacity value between 0 (fully transparent) and 1 (fully opaque).</param>
-/// <returns>The current <see cref="WatermarkHelper"/> instance for method chaining.</returns>
-/// <exception cref="ArgumentOutOfRangeException">Thrown when opacity is not between 0 and 1.</exception>
-public WatermarkHelper WithOpacity(double opacity)
+    /// Sets the opacity of the watermark.
+    /// </summary>
+    /// <param name="opacity">The opacity value between 0 (fully transparent) and 1 (fully opaque).</param>
+    /// <returns>The current <see cref="WatermarkHelper"/> instance for method chaining.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when opacity is not between 0 and 1.</exception>
+    public WatermarkHelper WithOpacity(double opacity)
     {
         if (opacity < 0 || opacity > 1)
         {
@@ -80,12 +83,12 @@ public WatermarkHelper WithOpacity(double opacity)
     }
 
     /// <summary>
-/// Sets the scale factor for the watermark.
-/// </summary>
-/// <param name="factor">The scaling factor for the watermark. Must be a positive value.</param>
-/// <returns>The current <see cref="WatermarkHelper"/> instance for method chaining.</returns>
-/// <exception cref="ArgumentOutOfRangeException">Thrown when factor is not positive.</exception>
-public WatermarkHelper WithScale(double factor)
+    /// Sets the scale factor for the watermark.
+    /// </summary>
+    /// <param name="factor">The scaling factor for the watermark. Must be a positive value.</param>
+    /// <returns>The current <see cref="WatermarkHelper"/> instance for method chaining.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when factor is not positive.</exception>
+    public WatermarkHelper WithScale(double factor)
     {
         if (factor <= 0)
         {
@@ -96,10 +99,10 @@ public WatermarkHelper WithScale(double factor)
     }
 
     /// <summary>
-/// Builds the FFmpeg filter complex string for applying the watermark.
-/// </summary>
-/// <returns>A filter complex string that can be used with FFmpeg to overlay the watermark on the video.</returns>
-public string BuildFilterComplex()
+    /// Builds the FFmpeg filter complex string for applying the watermark.
+    /// </summary>
+    /// <returns>A filter complex string that can be used with FFmpeg to overlay the watermark on the video.</returns>
+    public string BuildFilterComplex()
     {
         // Calculate position parameters based on watermark position
         string positionX, positionY;
@@ -139,10 +142,10 @@ public string BuildFilterComplex()
     }
 
     /// <summary>
-/// Builds the complete FFmpeg command arguments array for executing the watermarking process.
-/// </summary>
-/// <returns>An array of strings containing all FFmpeg command arguments including input/output paths and filter configuration.</returns>
-public string[] BuildArguments()
+    /// Builds the complete FFmpeg command arguments array for executing the watermarking process.
+    /// </summary>
+    /// <returns>An array of strings containing all FFmpeg command arguments including input/output paths and filter configuration.</returns>
+    public string[] BuildArguments()
     {
         return [
             "-y",
@@ -160,21 +163,33 @@ public string[] BuildArguments()
     }
 
     /// <summary>
-/// Asynchronously executes the FFmpeg process to apply the watermark to the video.
-/// </summary>
-/// <param name="ffmpegPath">The path to the FFmpeg executable. Defaults to "ffmpeg".</param>
-/// <param name="ct">Cancellation token for cancelling the operation.</param>
-/// <returns>A Task representing the asynchronous operation.</returns>
-/// <exception cref="InvalidOperationException">Thrown when the FFmpeg process exits with a non-zero exit code.</exception>
-public async Task RunAsync(string ffmpegPath = "ffmpeg", CancellationToken ct = default)
+    /// Asynchronously executes the FFmpeg process to apply the watermark to the video.
+    /// </summary>
+    /// <param name="ffmpegPath">The path to the FFmpeg executable. Defaults to "ffmpeg".</param>
+    /// <param name="ct">Cancellation token for cancelling the operation.</param>
+    /// <returns>A Task representing the asynchronous operation.</returns>
+    /// <exception cref="OperationCanceledException">The operation was cancelled via the cancellation token.</exception>
+    /// <exception cref="FFmpegException">Thrown when FFmpeg exits with a non-zero exit code.</exception>
+    public async Task RunAsync(string ffmpegPath = "ffmpeg", CancellationToken ct = default)
     {
         var arguments = BuildArguments();
-        using var process = new System.Diagnostics.Process
+
+        var process = new System.Diagnostics.Process
         {
             StartInfo = new System.Diagnostics.ProcessStartInfo
             {
                 FileName = ffmpegPath,
-                Arguments = string.Join(" ", System.Linq.Enumerable.Select(arguments, a => a.Contains(' ') ? $"\"{a}\"" : a)),
+                // Arguments are escaped using ArgumentEscaper-style command-line rules:
+                // values containing whitespace or special chars are wrapped in double quotes
+                // with proper escaping (see ArgumentEscaper.EscapeArgument).
+                Arguments = string.Join(" ", arguments.Select(a =>
+                {
+                    if (a.Contains(' ') || a.Contains('"') || a.Contains('\\'))
+                    {
+                        return ArgumentEscaper.EscapeArgument(a);
+                    }
+                    return a;
+                })),
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,
@@ -182,18 +197,60 @@ public async Task RunAsync(string ffmpegPath = "ffmpeg", CancellationToken ct = 
             }
         };
 
-        process.OutputDataReceived += (sender, args) => Console.WriteLine(args.Data);
-        process.ErrorDataReceived += (sender, args) => Console.Error.WriteLine(args.Data);
+        // Read stderr concurrently to avoid deadlock:
+        // ffmpeg writes a lot of stderr; if we wait for exit first and the pipe
+        // buffer (~64 KB) fills, ffmpeg blocks and WaitForExitAsync never completes.
+        var stderrTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var reader = process.StandardError;
+                var sb = new StringBuilder();
+                while (true)
+                {
+                    var line = await reader.ReadLineAsync().ConfigureAwait(false);
+                    if (line is null) break;
+                    sb.AppendLine(line);
+                }
+                return sb.ToString();
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+        }, ct);
 
-        process.Start();
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
+        try
+        {
+            await Task.WhenAll(process.WaitForExitAsync(ct), stderrTask).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            if (!process.HasExited)
+            {
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch (InvalidOperationException)
+                {
+                    // The process exited between the HasExited check and Kill; nothing left to stop.
+                }
+            }
+            await process.WaitForExitAsync().ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            throw;
+        }
 
-        await process.WaitForExitAsync(ct);
+        // Get the stderr that was read concurrently
+        var stderr = stderrTask.IsCompleted ? stderrTask.Result : await stderrTask;
 
         if (process.ExitCode != 0)
         {
-            throw new InvalidOperationException($"FFmpeg process failed with exit code {process.ExitCode}");
+            throw new FFmpegException(
+                $"{ffmpegPath} {string.Join(" ", arguments)}",
+                process.ExitCode,
+                stderr ?? string.Empty);
         }
     }
 }
