@@ -6,7 +6,7 @@ namespace FFmpegFluent;
 /// <summary>
 /// Represents FFmpeg processing progress information parsed from stderr output.
 /// </summary>
-public sealed class FFmpegProgress
+public sealed partial class FFmpegProgress
 {
     /// <summary>
     /// Gets the processed time.
@@ -69,143 +69,7 @@ public sealed class FFmpegProgress
 
         rawLine = ffmpegStdErrLine;
         var result = new FFmpegProgress();
-        var updated = false;
-
-        // Parse frame count
-        var frameMatch = Regex.Match(ffmpegStdErrLine, @"frame=\s*(-?\d+)");
-        if (frameMatch.Success)
-        {
-            if (long.TryParse(frameMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var frameValue))
-            {
-                // Guard against negative values
-                if (frameValue < 0)
-                {
-                    result.FrameCount = null;
-                }
-                else
-                {
-                    result.FrameCount = frameValue;
-                }
-                updated = true;
-            }
-        }
-
-        // Parse time (HH:MM:SS.ff format)
-        var timeMatch = Regex.Match(ffmpegStdErrLine, @"time=(\d{2}:\d{2}:\d{2}\.\d{2,})");
-        if (timeMatch.Success)
-        {
-            result.ProcessedTime = ParseTime(timeMatch.Groups[1].Value);
-            updated = true;
-        }
-        else
-        {
-            // Parse out_time_ms (milliseconds since start)
-            var outTimeMsMatch = Regex.Match(ffmpegStdErrLine, @"out_time_ms=(\d+)");
-            if (outTimeMsMatch.Success)
-            {
-                result.ProcessedTime = ParseMilliseconds(outTimeMsMatch.Groups[1].Value);
-                updated = true;
-            }
-        }
-
-        // Parse fps
-        var fpsMatch = Regex.Match(ffmpegStdErrLine, @"fps=\s*(-?[\d.]+)");
-        if (fpsMatch.Success)
-        {
-            if (double.TryParse(fpsMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var fpsValue))
-            {
-                // Guard against negative, infinity, and NaN values
-                if (double.IsInfinity(fpsValue) || double.IsNaN(fpsValue) || fpsValue < 0)
-                {
-                    result.Fps = null;
-                }
-                else
-                {
-                    result.Fps = fpsValue;
-                }
-                updated = true;
-            }
-        }
-
-        // Parse bitrate - handle N/A values
-        var bitrateMatch = Regex.Match(ffmpegStdErrLine, @"bitrate=\s*([^\s]+)");
-        if (bitrateMatch.Success)
-        {
-            var bitrateValue = bitrateMatch.Groups[1].Value.Trim();
-            // Map "N/A" to null
-            if (string.Equals(bitrateValue, "N/A", StringComparison.OrdinalIgnoreCase))
-            {
-                result.Bitrate = null;
-            }
-            else
-            {
-                result.Bitrate = bitrateValue;
-            }
-            updated = true;
-        }
-
-        // Parse speed
-        var speedMatch = Regex.Match(ffmpegStdErrLine, @"speed=\s*(-?[\d.]+)x");
-        if (speedMatch.Success)
-        {
-            if (double.TryParse(speedMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var speedValue))
-            {
-                // Guard against negative, infinity, and NaN values
-                if (double.IsInfinity(speedValue) || double.IsNaN(speedValue) || speedValue < 0)
-                {
-                    result.SpeedX = null;
-                }
-                else
-                {
-                    result.SpeedX = speedValue;
-                }
-                updated = true;
-            }
-        }
-
-        // Parse size - handle N/A values
-        var sizeMatch = Regex.Match(ffmpegStdErrLine, @"size=\s*([^\s]+)");
-        if (sizeMatch.Success)
-        {
-            var sizeValue = sizeMatch.Groups[1].Value.Trim();
-            // Map "N/A" to null
-            if (string.Equals(sizeValue, "N/A", StringComparison.OrdinalIgnoreCase))
-            {
-                // size=N/A is ignored as it's not a standard progress field
-            }
-            else
-            {
-                // size is available but we don't currently track it
-                updated = true;
-            }
-        }
-
-        // Parse percentage (when total duration is known)
-        var percentMatch = Regex.Match(ffmpegStdErrLine, @"L?percentage=\s*(-?[\d.]+)");
-        if (percentMatch.Success)
-        {
-            if (double.TryParse(percentMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var percentValue))
-            {
-                // Guard against negative, infinity, and NaN values, then clamp to 0-100
-                if (double.IsInfinity(percentValue) || double.IsNaN(percentValue) || percentValue < 0)
-                {
-                    result.Percent = null;
-                }
-                else
-                {
-                    // Clamp percentage to valid range
-                    if (percentValue > 100)
-                    {
-                        percentValue = 100;
-                    }
-                    result.Percent = percentValue;
-                }
-                updated = true;
-            }
-        }
-
-        // Only return a progress object if we successfully parsed at least one field
-        if (updated)
+        if (ParseInto(ffmpegStdErrLine, result))
         {
             progress = result;
             return true;
@@ -227,160 +91,142 @@ public sealed class FFmpegProgress
     }
 
     /// <summary>
-    /// Attempts to parse an FFmpeg progress line and update an existing progress instance incrementally.
+    /// Attempts to parse an FFmpeg progress line and merge its fields into an existing progress instance in place.
     /// </summary>
     /// <remarks>
-    /// This method is tolerant of unparsable or absent progress output. Unknown keys are ignored,
-    /// 'N/A' values are mapped to null.
-    /// Negative or invalid numeric values (e.g., frame=-1) are mapped to null.
+    /// Only the fields present in <paramref name="line"/> are changed; all other fields of <paramref name="current"/>
+    /// keep their previous values, so successive calls accumulate state (for example, a later line containing only
+    /// <c>frame=</c> leaves an earlier <c>fps=</c> untouched). Values are parsed with the same rules as
+    /// <see cref="TryParse(string, out FFmpegProgress?)"/>: 'N/A' maps to null, negative or non-finite numbers map to null,
+    /// and percentage is clamped to 100.
+    /// Nothing is modified and false is returned if <paramref name="line"/> is null, empty, or whitespace, or if
+    /// <paramref name="current"/> is null.
     /// </remarks>
-    /// <param name="line">The stderr line to parse.</param>
-    /// <param name="current">The progress instance to update with parsed values. If null, a new instance is created.</param>
-    /// <returns>True if parsing succeeded and at least one field was updated; otherwise, false.</returns>
+    /// <param name="line">The stderr or <c>-progress</c> line to parse.</param>
+    /// <param name="current">The instance to update in place. Passing null returns false.</param>
+    /// <returns>True if parsing succeeded and at least one field was updated on <paramref name="current"/>; otherwise, false.</returns>
     public static bool TryParse(string line, FFmpegProgress current)
     {
-        if (string.IsNullOrWhiteSpace(line))
+        if (current is null || string.IsNullOrWhiteSpace(line))
         {
             return false;
         }
 
-        var target = new FFmpegProgress();
+        return ParseInto(line, current);
+    }
 
-        // Copy existing values if current is not null
-        if (current != null)
-        {
-            target.ProcessedTime = current.ProcessedTime;
-            target.FrameCount = current.FrameCount;
-            target.Fps = current.Fps;
-            target.Bitrate = current.Bitrate;
-            target.SpeedX = current.SpeedX;
-            target.Percent = current.Percent;
-        }
-
+    /// <summary>
+    /// Parses every recognised field in <paramref name="line"/> and writes the values that were found into <paramref name="target"/>.
+    /// </summary>
+    /// <returns>True if at least one field was found; otherwise, false.</returns>
+    private static bool ParseInto(string line, FFmpegProgress target)
+    {
         var updated = false;
 
         // Parse frame count
-        var frameMatch = Regex.Match(line, @"frame=\s*(-?\d+)");
-        if (frameMatch.Success)
+        var frameMatch = FrameRegex().Match(line);
+        if (frameMatch.Success && long.TryParse(frameMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var frameValue))
         {
-            if (long.TryParse(frameMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var frameValue))
-            {
-                // Guard against negative values
-                if (frameValue < 0)
-                {
-                    target.FrameCount = null;
-                }
-                else
-                {
-                    target.FrameCount = frameValue;
-                }
-                updated = true;
-            }
-        }
-
-        // Parse time (HH:MM:SS.ff format)
-        var timeMatch = Regex.Match(line, @"time=(\d{2}:\d{2}:\d{2}\.\d{2,})");
-        if (timeMatch.Success)
-        {
-            target.ProcessedTime = ParseTime(timeMatch.Groups[1].Value);
+            // Guard against negative values
+            target.FrameCount = frameValue < 0 ? (long?)null : frameValue;
             updated = true;
         }
-        else
+
+        // Parse processed time from stderr time= or -progress out_time keys
+        var processedTime = ParseProcessedTime(line);
+        if (processedTime.HasValue)
         {
-            // Parse out_time_ms (milliseconds since start)
-            var outTimeMsMatch = Regex.Match(line, @"out_time_ms=(\d+)");
-            if (outTimeMsMatch.Success)
-            {
-                target.ProcessedTime = ParseMilliseconds(outTimeMsMatch.Groups[1].Value);
-                updated = true;
-            }
+            target.ProcessedTime = processedTime.Value;
+            updated = true;
         }
 
         // Parse fps
-        var fpsMatch = Regex.Match(line, @"fps=\s*(-?[\d.]+)");
-        if (fpsMatch.Success)
+        var fpsMatch = FpsRegex().Match(line);
+        if (fpsMatch.Success && double.TryParse(fpsMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var fpsValue))
         {
-            if (double.TryParse(fpsMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var fpsValue))
-            {
-                // Guard against negative, infinity, and NaN values
-                if (double.IsInfinity(fpsValue) || double.IsNaN(fpsValue) || fpsValue < 0)
-                {
-                    target.Fps = null;
-                }
-                else
-                {
-                    target.Fps = fpsValue;
-                }
-                updated = true;
-            }
+            // Guard against negative, infinity, and NaN values
+            target.Fps = IsNonNegativeFinite(fpsValue) ? fpsValue : (double?)null;
+            updated = true;
         }
 
         // Parse bitrate - handle N/A values
-        var bitrateMatch = Regex.Match(line, @"bitrate=\s*([^\s]+)");
+        var bitrateMatch = BitrateRegex().Match(line);
         if (bitrateMatch.Success)
         {
             var bitrateValue = bitrateMatch.Groups[1].Value.Trim();
             // Map "N/A" to null
-            if (string.Equals(bitrateValue, "N/A", StringComparison.OrdinalIgnoreCase))
-            {
-                target.Bitrate = null;
-            }
-            else
-            {
-                target.Bitrate = bitrateValue;
-            }
+            target.Bitrate = string.Equals(bitrateValue, "N/A", StringComparison.OrdinalIgnoreCase) ? null : bitrateValue;
             updated = true;
         }
 
         // Parse speed
-        var speedMatch = Regex.Match(line, @"speed=\s*(-?[\d.]+)x");
-        if (speedMatch.Success)
+        var speedMatch = SpeedRegex().Match(line);
+        if (speedMatch.Success && double.TryParse(speedMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var speedValue))
         {
-            if (double.TryParse(speedMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var speedValue))
-            {
-                // Guard against negative, infinity, and NaN values
-                if (double.IsInfinity(speedValue) || double.IsNaN(speedValue) || speedValue < 0)
-                {
-                    target.SpeedX = null;
-                }
-                else
-                {
-                    target.SpeedX = speedValue;
-                }
-                updated = true;
-            }
+            // Guard against negative, infinity, and NaN values
+            target.SpeedX = IsNonNegativeFinite(speedValue) ? speedValue : (double?)null;
+            updated = true;
+        }
+
+        // Parse size - N/A is ignored as it's not a standard progress field
+        var sizeMatch = SizeRegex().Match(line);
+        if (sizeMatch.Success && !string.Equals(sizeMatch.Groups[1].Value.Trim(), "N/A", StringComparison.OrdinalIgnoreCase))
+        {
+            // size is available but we don't currently track it
+            updated = true;
         }
 
         // Parse percentage (when total duration is known)
-        var percentMatch = Regex.Match(line, @"L?percentage=\s*(-?[\d.]+)");
-        if (percentMatch.Success)
+        var percentMatch = PercentRegex().Match(line);
+        if (percentMatch.Success && double.TryParse(percentMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var percentValue))
         {
-            if (double.TryParse(percentMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var percentValue))
-            {
-                // Guard against negative, infinity, and NaN values, then clamp to 0-100
-                if (double.IsInfinity(percentValue) || double.IsNaN(percentValue) || percentValue < 0)
-                {
-                    target.Percent = null;
-                }
-                else
-                {
-                    // Clamp percentage to valid range
-                    if (percentValue > 100)
-                    {
-                        percentValue = 100;
-                    }
-                    target.Percent = percentValue;
-                }
-                updated = true;
-            }
+            // Guard against negative, infinity, and NaN values, then clamp to 0-100
+            target.Percent = IsNonNegativeFinite(percentValue) ? Math.Min(percentValue, 100) : (double?)null;
+            updated = true;
         }
 
         return updated;
     }
 
+    private static TimeSpan? ParseProcessedTime(string line)
+    {
+        // Stderr status line: "time=HH:MM:SS.cc". The lookbehind stops it from matching "out_time=".
+        var match = TimeRegex().Match(line);
+        if (match.Success)
+        {
+            return ParseTime(match.Groups[1].Value);
+        }
+
+        // -progress output. ffmpeg's out_time_ms is microseconds despite its name, so both keys use the same parser.
+        match = OutTimeUsRegex().Match(line);
+        if (match.Success && TryParseMicroseconds(match.Groups[1].Value, out var fromUs))
+        {
+            return fromUs;
+        }
+
+        match = OutTimeMsRegex().Match(line);
+        if (match.Success && TryParseMicroseconds(match.Groups[1].Value, out var fromMs))
+        {
+            return fromMs;
+        }
+
+        match = OutTimeRegex().Match(line);
+        if (match.Success)
+        {
+            return ParseTime(match.Groups[1].Value);
+        }
+
+        return null;
+    }
+
+    private static bool IsNonNegativeFinite(double value)
+    {
+        return !double.IsInfinity(value) && !double.IsNaN(value) && value >= 0;
+    }
+
     private static TimeSpan ParseTime(string timeString)
     {
-        var parts = timeString.Split(':', '.', StringSplitOptions.RemoveEmptyEntries);
+        var parts = timeString.Split(new[] { ':', '.' }, StringSplitOptions.RemoveEmptyEntries);
 
         if (parts.Length < 3)
         {
@@ -404,9 +250,49 @@ public sealed class FFmpegProgress
         return new TimeSpan(0, hours, minutes, seconds, milliseconds);
     }
 
-    private static TimeSpan ParseMilliseconds(string millisecondsString)
+    private static bool TryParseMicroseconds(string microsecondsString, out TimeSpan result)
     {
-        var milliseconds = long.Parse(millisecondsString, CultureInfo.InvariantCulture);
-        return TimeSpan.FromMilliseconds(milliseconds);
+        result = default;
+
+        // One microsecond is 10 ticks; reject values that would overflow TimeSpan.
+        const long TicksPerMicrosecond = 10;
+        if (!long.TryParse(microsecondsString, NumberStyles.Integer, CultureInfo.InvariantCulture, out var microseconds)
+            || microseconds > TimeSpan.MaxValue.Ticks / TicksPerMicrosecond)
+        {
+            return false;
+        }
+
+        result = TimeSpan.FromTicks(microseconds * TicksPerMicrosecond);
+        return true;
     }
+
+    [GeneratedRegex(@"frame=\s*(-?\d+)")]
+    private static partial Regex FrameRegex();
+
+    [GeneratedRegex(@"(?<![A-Za-z_])time=(\d{2}:\d{2}:\d{2}\.\d{2,})")]
+    private static partial Regex TimeRegex();
+
+    [GeneratedRegex(@"out_time=(\d{2}:\d{2}:\d{2}\.\d{2,})")]
+    private static partial Regex OutTimeRegex();
+
+    [GeneratedRegex(@"out_time_us=(\d+)")]
+    private static partial Regex OutTimeUsRegex();
+
+    [GeneratedRegex(@"out_time_ms=(\d+)")]
+    private static partial Regex OutTimeMsRegex();
+
+    [GeneratedRegex(@"fps=\s*(-?[\d.]+)")]
+    private static partial Regex FpsRegex();
+
+    [GeneratedRegex(@"bitrate=\s*([^\s]+)")]
+    private static partial Regex BitrateRegex();
+
+    [GeneratedRegex(@"speed=\s*(-?[\d.]+)x")]
+    private static partial Regex SpeedRegex();
+
+    [GeneratedRegex(@"size=\s*([^\s]+)")]
+    private static partial Regex SizeRegex();
+
+    [GeneratedRegex(@"L?percentage=\s*(-?[\d.]+)")]
+    private static partial Regex PercentRegex();
 }
