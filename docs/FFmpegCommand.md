@@ -92,6 +92,16 @@ The `FFmpegCommand` class provides a fluent interface for constructing FFmpeg co
 - **Exceptions**:
   - `ArgumentOutOfRangeException` if `total` is less than or equal to zero.
 
+### WithGracefulStop
+- **Signature**: `public FFmpegCommand WithGracefulStop(TimeSpan gracePeriod)`
+- **Purpose**: On cancellation or timeout, writes `q` to FFmpeg's standard input and waits up to `gracePeriod` for it to exit before killing the process tree. FFmpeg finalizes the container on `q`, so MP4/MOV outputs stay playable.
+- **Notes**:
+  - Opt-in. Without it, cancellation and timeout kill the process immediately, which can leave MP4/MOV outputs without a moov atom.
+  - Applies to every overload that runs the process, including `RunTwoPassAsync`. The timeout still throws `TimeoutException` and cancellation still throws `OperationCanceledException`, whether or not FFmpeg exited within the grace period.
+  - Without this call, standard input is closed at start, so an interactive prompt such as `Overwrite? [y/N]` fails instead of blocking.
+- **Exceptions**:
+  - `ArgumentOutOfRangeException` if `gracePeriod` is less than or equal to zero.
+
 ### WithTwoPass and RunTwoPassAsync
 - **Signature**: `public FFmpegCommand WithTwoPass(string? logFilePath = null)` and `public Task<int> RunTwoPassAsync(IProgress<FFmpegProgress>? progress = null, CancellationToken ct = default)`
 - **Purpose**: `WithTwoPass` enables two-pass encoding using the given pass-statistics prefix. `RunTwoPassAsync` runs pass 1 (analysis, audio disabled, output discarded to `/dev/null` or `NUL`) and then pass 2 (the real encode).

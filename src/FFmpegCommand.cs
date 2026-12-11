@@ -51,6 +51,7 @@ public sealed class FFmpegCommand
     internal string? _passLogFilePath;
     private bool _passLogFileOwned;
     private TimeSpan? _timeout;
+    private TimeSpan? _gracefulStopPeriod;
     private TimeSpan? _expectedDuration;
     private VideoOptions? _pendingVideo;
 
@@ -201,6 +202,27 @@ public sealed class FFmpegCommand
         }
 
         _timeout = timeout;
+        return this;
+    }
+
+    /// <summary>
+    /// Configures a graceful stop for cancellation and timeout: FFmpeg is asked to quit by writing <c>q</c> to its standard input before the process tree is killed.
+    /// </summary>
+    /// <param name="gracePeriod">How long to wait for FFmpeg to exit after <c>q</c> before killing it. Must be greater than zero.</param>
+    /// <returns>The current instance of the <see cref="FFmpegCommand"/> class.</returns>
+    /// <remarks>
+    /// Killing FFmpeg mid-write can leave MP4/MOV outputs without a moov atom, so they cannot be played. FFmpeg finalizes the container when it receives <c>q</c>.
+    /// Without this call, cancellation and timeout kill the process immediately.
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="gracePeriod"/> is less than or equal to <see cref="TimeSpan.Zero"/>.</exception>
+    public FFmpegCommand WithGracefulStop(TimeSpan gracePeriod)
+    {
+        if (gracePeriod <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(gracePeriod), "Grace period must be greater than zero.");
+        }
+
+        _gracefulStopPeriod = gracePeriod;
         return this;
     }
 
@@ -563,6 +585,12 @@ public sealed class FFmpegCommand
 
         process.Start();
 
+        if (_gracefulStopPeriod is null)
+        {
+            // Closing stdin makes an interactive prompt such as "Overwrite? [y/N]" fail fast instead of blocking on the open pipe.
+            process.StandardInput.Close();
+        }
+
         using var timeoutCts = timeout.HasValue
             ? CancellationTokenSource.CreateLinkedTokenSource(ct)
             : null;
@@ -612,13 +640,19 @@ public sealed class FFmpegCommand
         {
             if (!process.HasExited)
             {
-                try
+                var exitedGracefully = _gracefulStopPeriod is { } gracePeriod
+                    && await TryStopGracefullyAsync(process, gracePeriod).ConfigureAwait(false);
+
+                if (!exitedGracefully && !process.HasExited)
                 {
-                    process.Kill(entireProcessTree: true);
-                }
-                catch (InvalidOperationException)
-                {
-                    // The process exited between the HasExited check and Kill; nothing left to stop.
+                    try
+                    {
+                        process.Kill(entireProcessTree: true);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // The process exited between the HasExited check and Kill; nothing left to stop.
+                    }
                 }
             }
             await process.WaitForExitAsync().ConfigureAwait(false);
@@ -633,6 +667,36 @@ public sealed class FFmpegCommand
         }
 
         return await GetResultAsync(process, stderrLines, arguments).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Writes <c>q</c> to the process's standard input and waits for it to exit.
+    /// </summary>
+    /// <param name="process">The running FFmpeg process whose standard input is still open.</param>
+    /// <param name="gracePeriod">How long to wait for the process to exit after <c>q</c>.</param>
+    /// <returns><see langword="true"/> if the process exited within <paramref name="gracePeriod"/>; otherwise <see langword="false"/>.</returns>
+    private static async Task<bool> TryStopGracefullyAsync(Process process, TimeSpan gracePeriod)
+    {
+        try
+        {
+            await process.StandardInput.WriteAsync("q").ConfigureAwait(false);
+            await process.StandardInput.FlushAsync().ConfigureAwait(false);
+        }
+        catch (IOException)
+        {
+            // The pipe is already closed, so the process is exiting on its own; the wait below decides the outcome.
+        }
+
+        using var graceCts = new CancellationTokenSource(gracePeriod);
+        try
+        {
+            await process.WaitForExitAsync(graceCts.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
     }
 
     private async Task<int> GetResultAsync(Process process, Queue<string> stderrLines, string arguments)
