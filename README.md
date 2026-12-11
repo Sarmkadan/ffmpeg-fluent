@@ -237,7 +237,31 @@ The `HardwareAccelOptions` type allows you to configure hardware acceleration op
 ## FFmpegProgress
 The `FFmpegProgress` type represents the progress information reported by FFmpeg during a conversion. It exposes the amount of processed time, frames per second, bitrate, frame count, and speed multiplier, and can be parsed from FFmpeg’s progress output.
 
+`Percent` is only set when the expected total duration is known. Probe the input and pass its duration to `WithExpectedDuration`; without it, `Percent` stays `null`.
+
 Example usage:
+```csharp
+var info = await MediaInfo.ProbeAsync("input.mp4");
+
+var command = FFmpegCommand.Create()
+    .AddInput("input.mp4")
+    .AddOutput("output.mp4");
+
+if (info.Duration > TimeSpan.Zero)
+{
+    command.WithExpectedDuration(info.Duration);
+}
+
+var progress = new Progress<FFmpegProgress>(p =>
+{
+    if (p.Percent is double percent)
+    {
+        Console.WriteLine($"{percent:F1}%");
+    }
+});
+
+await command.RunAsync(progress);
+```
 
 ## FFmpegException
 The `FFmpegException` type represents a failure raised when an FFmpeg process exits with an error. It exposes the process exit code, the captured standard error output, and the full command line that was executed, making failed invocations easy to diagnose and log.

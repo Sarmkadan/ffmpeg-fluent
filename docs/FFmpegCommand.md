@@ -82,6 +82,16 @@ The `FFmpegCommand` class provides a fluent interface for constructing FFmpeg co
   - `InvalidOperationException` if the command line cannot be built (e.g., missing inputs/outputs).
   - Any exception thrown by `System.Diagnostics.Process` (e.g., `Win32Exception` if the `ffmpeg` executable cannot be found).
 
+### WithExpectedDuration
+- **Signature**: `public FFmpegCommand WithExpectedDuration(TimeSpan total)`
+- **Purpose**: Sets the expected total duration so progress reports from `RunAsync(IProgress<FFmpegProgress>?, Action<FFmpegProgress>?, CancellationToken)` include `FFmpegProgress.Percent`.
+- **Notes**:
+  - Opt-in. Without it, `Percent` is `null`.
+  - Each report's `Percent` is `ProcessedTime / total * 100`, clamped to 0-100.
+  - Only the progress overload of `RunAsync` applies it. `RunTwoPassAsync` and the timeout overloads do not.
+- **Exceptions**:
+  - `ArgumentOutOfRangeException` if `total` is less than or equal to zero.
+
 ### WithTwoPass and RunTwoPassAsync
 - **Signature**: `public FFmpegCommand WithTwoPass(string? logFilePath = null)` and `public Task<int> RunTwoPassAsync(IProgress<FFmpegProgress>? progress = null, CancellationToken ct = default)`
 - **Purpose**: `WithTwoPass` enables two-pass encoding using the given pass-statistics prefix. `RunTwoPassAsync` runs pass 1 (analysis, audio disabled, output discarded to `/dev/null` or `NUL`) and then pass 2 (the real encode).

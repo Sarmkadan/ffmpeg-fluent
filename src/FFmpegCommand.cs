@@ -51,6 +51,7 @@ public sealed class FFmpegCommand
     internal string? _passLogFilePath;
     private bool _passLogFileOwned;
     private TimeSpan? _timeout;
+    private TimeSpan? _expectedDuration;
     private VideoOptions? _pendingVideo;
 
     /// <summary>
@@ -204,6 +205,27 @@ public sealed class FFmpegCommand
     }
 
     /// <summary>
+    /// Sets the expected total duration, so progress reports from <see cref="RunAsync(IProgress{FFmpegProgress}?, Action{FFmpegProgress}?, CancellationToken)"/> include <see cref="FFmpegProgress.Percent"/>.
+    /// </summary>
+    /// <param name="total">The expected duration of the output, such as the input's duration for a transcode. Must be greater than zero.</param>
+    /// <returns>The current instance of the <see cref="FFmpegCommand"/> class.</returns>
+    /// <remarks>
+    /// Opt-in. Without it, <see cref="FFmpegProgress.Percent"/> stays null. Each report's percentage is <c>ProcessedTime / total * 100</c>, clamped to 0-100,
+    /// so a processed time past <paramref name="total"/> reports 100. Only the <see cref="RunAsync(IProgress{FFmpegProgress}?, Action{FFmpegProgress}?, CancellationToken)"/> overload applies it.
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="total"/> is less than or equal to <see cref="TimeSpan.Zero"/>.</exception>
+    public FFmpegCommand WithExpectedDuration(TimeSpan total)
+    {
+        if (total <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(total), "Expected duration must be greater than zero.");
+        }
+
+        _expectedDuration = total;
+        return this;
+    }
+
+    /// <summary>
     /// Builds the command line arguments for the specified encoding pass.
     /// </summary>
     /// <param name="pass">The pass number (1 or 2).</param>
@@ -303,12 +325,58 @@ public sealed class FFmpegCommand
     /// <param name="progressAction">An optional progress callback action.</param>
     /// <param name="ct">An optional cancellation token.</param>
     /// <returns>The exit code of the command.</returns>
+    /// <remarks>
+    /// When <see cref="WithExpectedDuration"/> was called, each report's <see cref="FFmpegProgress.Percent"/> is set before it reaches <paramref name="progress"/> or <paramref name="progressAction"/>.
+    /// </remarks>
     /// <exception cref="TimeoutException">The configured timeout elapses before the command completes.</exception>
     public async Task<int> RunAsync(IProgress<FFmpegProgress>? progress = null, Action<FFmpegProgress>? progressAction = null, CancellationToken ct = default)
     {
         this.EnsureValid();
-        await RunAsync(progress, progressAction, _timeout, ct).ConfigureAwait(false);
-        return 0;
+
+        if (_expectedDuration is { } total)
+        {
+            progress = progress is null ? null : WithPercentProgress(progress, total);
+            progressAction = progressAction is null ? null : WithPercent(progressAction, total);
+        }
+
+        return await RunAsync(progress, progressAction, _timeout, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Computes the percentage of <paramref name="total"/> covered by <paramref name="processed"/>, clamped to 0-100.
+    /// </summary>
+    /// <param name="processed">The processed time reported by FFmpeg.</param>
+    /// <param name="total">The expected duration. Must be greater than zero.</param>
+    /// <returns>The percentage in the range 0 to 100.</returns>
+    internal static double ComputePercent(TimeSpan processed, TimeSpan total)
+    {
+        return Math.Clamp((double)processed.Ticks / total.Ticks * 100, 0, 100);
+    }
+
+    /// <summary>
+    /// Wraps a progress callback so each report has <see cref="FFmpegProgress.Percent"/> set from <paramref name="total"/> before it is forwarded.
+    /// </summary>
+    /// <param name="report">The callback to forward to.</param>
+    /// <param name="total">The expected duration.</param>
+    /// <returns>A callback that sets <see cref="FFmpegProgress.Percent"/> and then calls <paramref name="report"/>.</returns>
+    internal static Action<FFmpegProgress> WithPercent(Action<FFmpegProgress> report, TimeSpan total)
+    {
+        return progress =>
+        {
+            progress.Percent = ComputePercent(progress.ProcessedTime, total);
+            report(progress);
+        };
+    }
+
+    /// <summary>
+    /// Wraps a progress reporter so each report has <see cref="FFmpegProgress.Percent"/> set from <paramref name="total"/> before it is forwarded.
+    /// </summary>
+    /// <param name="progress">The reporter to forward to.</param>
+    /// <param name="total">The expected duration.</param>
+    /// <returns>A reporter that sets <see cref="FFmpegProgress.Percent"/> and then reports to <paramref name="progress"/>.</returns>
+    internal static IProgress<FFmpegProgress> WithPercentProgress(IProgress<FFmpegProgress> progress, TimeSpan total)
+    {
+        return new DelegateProgress(WithPercent(progress.Report, total));
     }
 
     /// <summary>
@@ -576,5 +644,13 @@ public sealed class FFmpegCommand
         }
 
         return process.ExitCode;
+    }
+
+    /// <summary>
+    /// Adapts an <see cref="Action{T}"/> to <see cref="IProgress{T}"/> without marshalling to a synchronization context.
+    /// </summary>
+    private sealed class DelegateProgress(Action<FFmpegProgress> report) : IProgress<FFmpegProgress>
+    {
+        public void Report(FFmpegProgress value) => report(value);
     }
 }
