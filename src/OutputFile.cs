@@ -139,7 +139,13 @@ public sealed class OutputFile
     /// Builds the sequence of command line arguments for this output file, including options, video and audio arguments, and the file path.
     /// </summary>
     /// <returns>An <see cref="IEnumerable{String}"/> containing the ordered arguments.</returns>
-    public IEnumerable<string> BuildArgs()
+    public IEnumerable<string> BuildArgs() => BuildOptionArgs().Append(ArgumentEscaper.EscapePath(Path));
+
+    /// <summary>
+    /// Builds the options, video and audio arguments for this output file, without the file path.
+    /// </summary>
+    /// <returns>An <see cref="IEnumerable{String}"/> containing the ordered arguments that precede the output path.</returns>
+    internal IEnumerable<string> BuildOptionArgs()
     {
         foreach (var option in _options)
         {
@@ -155,7 +161,5 @@ public sealed class OutputFile
         {
             yield return audioArg;
         }
-
-        yield return ArgumentEscaper.EscapePath(Path);
     }
 }

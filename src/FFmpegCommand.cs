@@ -49,6 +49,7 @@ public sealed class FFmpegCommand
     internal readonly FilterGraph _filterGraph = new();
     internal readonly List<string> _globalOptions = [];
     internal string? _passLogFilePath;
+    private bool _passLogFileOwned;
     private TimeSpan? _timeout;
     private VideoOptions? _pendingVideo;
 
@@ -172,15 +173,16 @@ public sealed class FFmpegCommand
     /// <summary>
     /// Configures two-pass encoding for the command.
     /// </summary>
-    /// <param name="logFilePath">Path to the file where FFmpeg will store pass statistics. If null, a temporary file will be created.</param>
+    /// <param name="logFilePath">Path prefix for FFmpeg's pass statistics files (FFmpeg writes <c>&lt;prefix&gt;-0.log</c> and <c>&lt;prefix&gt;-0.log.mbtree</c>). If null, a unique prefix under the temporary directory is generated; no file is created up front, and <see cref="RunTwoPassAsync"/> deletes the generated files afterwards.</param>
     /// <returns>The current instance of the <see cref="FFmpegCommand"/> class.</returns>
     /// <remarks>
     /// Two-pass encoding improves quality for variable bitrate codecs like libx264.
-    /// Call <see cref="BuildPassArguments"/> to get the arguments for each pass.
+    /// Call <see cref="BuildPassArguments"/> to get the arguments for each pass, or <see cref="RunTwoPassAsync"/> to run both passes.
     /// </remarks>
     public FFmpegCommand WithTwoPass(string? logFilePath = null)
     {
-        _passLogFilePath = logFilePath ?? Path.GetTempFileName();
+        _passLogFileOwned = logFilePath is null;
+        _passLogFilePath = logFilePath ?? Path.Combine(Path.GetTempPath(), $"ffmpeg-fluent-pass-{Guid.NewGuid():N}");
         return this;
     }
 
@@ -205,8 +207,9 @@ public sealed class FFmpegCommand
     /// Builds the command line arguments for the specified encoding pass.
     /// </summary>
     /// <param name="pass">The pass number (1 or 2).</param>
-    /// <returns>An <see cref="IEnumerable{T}"/> of <see cref="string"/> containing the arguments for the specified pass.</returns>
+    /// <returns>An <see cref="IEnumerable{T}"/> of <see cref="string"/> containing the arguments for the specified pass. Pass 1 ends with the null muxer and its sink (<c>/dev/null</c>, or <c>NUL</c> on Windows) and has no output path; pass 2 ends with the output path.</returns>
     /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="pass"/> is not 1 or 2.</exception>
+    /// <exception cref="InvalidOperationException">Thrown when <see cref="WithTwoPass"/> has not been called, or when the command does not have exactly one output.</exception>
     public IEnumerable<string> BuildPassArguments(int pass)
     {
         if (pass != 1 && pass != 2)
@@ -217,6 +220,11 @@ public sealed class FFmpegCommand
         if (_passLogFilePath == null)
         {
             throw new InvalidOperationException("Two-pass encoding not configured. Call WithTwoPass() first.");
+        }
+
+        if (_outputs.Count != 1)
+        {
+            throw new InvalidOperationException($"Two-pass encoding requires exactly one output, but the command has {_outputs.Count}.");
         }
 
         var args = new List<string>(_globalOptions);
@@ -231,31 +239,27 @@ public sealed class FFmpegCommand
             args.Add($"-filter_complex {ArgumentEscaper.EscapeFilterGraph(_filterGraph.Build())}");
         }
 
-        foreach (var output in _outputs)
-        {
-            args.AddRange(output.BuildArgs());
-        }
+        // FFmpeg rejects options placed after the output file, so the pass options go before the output path.
+        var output = _outputs[0];
+        args.AddRange(output.BuildOptionArgs());
 
-        // Add pass-specific options
+        args.Add("-pass");
+        args.Add(pass.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        args.Add($"-passlogfile {ArgumentEscaper.EscapePath(_passLogFilePath)}");
+
         if (pass == 1)
         {
-            // First pass: analyze and write stats, no audio, output to null
-            args.Add("-pass");
-            args.Add("1");
+            // First pass: analyze and write stats, no audio, output discarded to the null muxer
             args.Add("-an");
             args.Add("-f");
             args.Add("null");
-            args.Add(OperatingSystem.IsWindows() ? "NUL" : "nul");
+            args.Add(OperatingSystem.IsWindows() ? "NUL" : "/dev/null");
         }
-        else if (pass == 2)
+        else
         {
-            // Second pass: use stats from first pass
-            args.Add("-pass");
-            args.Add("2");
+            // Second pass: encode the real output using the stats from the first pass
+            args.Add(ArgumentEscaper.EscapePath(output.Path));
         }
-
-        // Add pass log file path
-        args.Add($"-passlogfile {_passLogFilePath}");
 
         return args;
     }
@@ -389,12 +393,99 @@ public sealed class FFmpegCommand
             throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout must be non-negative.");
         }
 
+        return await RunProcessAsync(BuildCommandLine(), progress, progressAction, timeout, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Runs two-pass encoding asynchronously: pass 1 analyzes the input and writes statistics, then pass 2 encodes the output using them.
+    /// </summary>
+    /// <param name="progress">An optional progress reporter. Both passes report to it, so the percentage starts again when pass 2 begins.</param>
+    /// <param name="ct">An optional cancellation token. Cancelling either pass kills its FFmpeg process.</param>
+    /// <returns>The exit code of pass 2.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when <see cref="WithTwoPass"/> has not been called, or the command does not have exactly one output.</exception>
+    /// <exception cref="FFmpegOptionsValidationException">Thrown before FFmpeg starts when any output's video or audio options are invalid.</exception>
+    /// <exception cref="TimeoutException">Thrown when the timeout set by <see cref="WithTimeout"/> elapses before either pass completes. The timeout applies to each pass separately.</exception>
+    /// <exception cref="FFmpegException">Thrown when either pass exits with a non-zero code.</exception>
+    /// <remarks>
+    /// When <see cref="WithTwoPass"/> was called without a path, the statistics files generated for that prefix are deleted when this method returns,
+    /// whether it succeeds or fails. Files at a caller-supplied path are left in place.
+    /// </remarks>
+    public async Task<int> RunTwoPassAsync(IProgress<FFmpegProgress>? progress = null, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(_locator);
+        this.EnsureValid();
+        EnsureOutputOptionsValid();
+
+        // Builds both argument strings first, so a missing WithTwoPass call fails before FFmpeg starts.
+        var pass1 = string.Join(" ", BuildPassArguments(1));
+        var pass2 = string.Join(" ", BuildPassArguments(2));
+
+        try
+        {
+            await RunProcessAsync(pass1, progress, null, _timeout, ct).ConfigureAwait(false);
+            return await RunProcessAsync(pass2, progress, null, _timeout, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (_passLogFileOwned && _passLogFilePath is { } generatedPrefix)
+            {
+                DeletePassLogFiles(generatedPrefix);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Deletes the file at <paramref name="prefix"/> and every file FFmpeg derives from it (<c>&lt;prefix&gt;-N.log</c>, <c>&lt;prefix&gt;-N.log.mbtree</c>).
+    /// Cleanup is best-effort: a file that cannot be deleted is skipped so it does not hide the result of the encode.
+    /// </summary>
+    /// <param name="prefix">The pass log prefix generated by <see cref="WithTwoPass"/>.</param>
+    private static void DeletePassLogFiles(string prefix)
+    {
+        var directory = Path.GetDirectoryName(prefix);
+        var name = Path.GetFileName(prefix);
+        var candidates = new List<string> { prefix };
+
+        if (!string.IsNullOrEmpty(directory) && Directory.Exists(directory))
+        {
+            candidates.AddRange(Directory.EnumerateFiles(directory, name + "-*"));
+        }
+
+        foreach (var file in candidates)
+        {
+            try
+            {
+                File.Delete(file);
+            }
+            catch (IOException)
+            {
+                // Best-effort cleanup; the encode result takes precedence.
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Best-effort cleanup; the encode result takes precedence.
+            }
+        }
+    }
+
+    /// <summary>
+    /// Starts an FFmpeg process with the given argument string, reports its progress, and waits for it to exit.
+    /// </summary>
+    /// <param name="arguments">The complete argument string passed to FFmpeg.</param>
+    /// <param name="progress">An optional progress reporter.</param>
+    /// <param name="progressAction">An optional progress callback action.</param>
+    /// <param name="timeout">The maximum duration to allow for the process to complete. If null, no timeout is enforced.</param>
+    /// <param name="ct">An optional cancellation token.</param>
+    /// <returns>The exit code of the process.</returns>
+    /// <exception cref="TimeoutException">The timeout elapses before the process completes.</exception>
+    /// <exception cref="FFmpegException">The process exits with a non-zero code.</exception>
+    private async Task<int> RunProcessAsync(string arguments, IProgress<FFmpegProgress>? progress, Action<FFmpegProgress>? progressAction, TimeSpan? timeout, CancellationToken ct)
+    {
         using var process = new Process
         {
             StartInfo =
             {
                 FileName = _locator.FFmpegPath,
-                Arguments = BuildCommandLine(),
+                Arguments = arguments,
                 RedirectStandardError = true,
                 RedirectStandardInput = true,
                 UseShellExecute = false,
@@ -466,22 +557,22 @@ public sealed class FFmpegCommand
 
             if (timeoutCts?.IsCancellationRequested == true && !ct.IsCancellationRequested)
             {
-                var commandLine = $"{_locator.FFmpegPath} {BuildCommandLine()}";
+                var commandLine = $"{_locator.FFmpegPath} {arguments}";
                 throw new TimeoutException($"FFmpeg command timed out after {timeout!.Value}: {commandLine}");
             }
             
             ct.ThrowIfCancellationRequested();
         }
 
-        return await GetResultAsync(process, stderrLines).ConfigureAwait(false);
+        return await GetResultAsync(process, stderrLines, arguments).ConfigureAwait(false);
     }
 
-    private async Task<int> GetResultAsync(Process process, Queue<string> stderrLines)
+    private async Task<int> GetResultAsync(Process process, Queue<string> stderrLines, string arguments)
     {
         if (process.ExitCode != 0)
         {
             var errorMessage = string.Join(Environment.NewLine, stderrLines);
-            throw new FFmpegException(BuildCommandLine(), process.ExitCode, errorMessage);
+            throw new FFmpegException(arguments, process.ExitCode, errorMessage);
         }
 
         return process.ExitCode;

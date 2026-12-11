@@ -82,6 +82,15 @@ The `FFmpegCommand` class provides a fluent interface for constructing FFmpeg co
   - `InvalidOperationException` if the command line cannot be built (e.g., missing inputs/outputs).
   - Any exception thrown by `System.Diagnostics.Process` (e.g., `Win32Exception` if the `ffmpeg` executable cannot be found).
 
+### WithTwoPass and RunTwoPassAsync
+- **Signature**: `public FFmpegCommand WithTwoPass(string? logFilePath = null)` and `public Task<int> RunTwoPassAsync(IProgress<FFmpegProgress>? progress = null, CancellationToken ct = default)`
+- **Purpose**: `WithTwoPass` enables two-pass encoding using the given pass-statistics prefix. `RunTwoPassAsync` runs pass 1 (analysis, audio disabled, output discarded to `/dev/null` or `NUL`) and then pass 2 (the real encode).
+- **Notes**:
+  - Requires exactly one output. `BuildPassArguments` throws `InvalidOperationException` otherwise.
+  - When `logFilePath` is null, a unique prefix under the temp directory is generated and no file is created up front. `RunTwoPassAsync` deletes the generated `<prefix>-N.log` and `<prefix>-N.log.mbtree` files when it returns or throws. Caller-supplied prefixes are never deleted.
+  - The configured timeout applies to each pass separately. Progress from both passes goes to the same reporter.
+  - The return value is the exit code of pass 2.
+
 ## Usage
 
 ### Simple transcoding
